@@ -1,6 +1,8 @@
 # SwipeLab Agent
 
 **Un agente Android que lee la interfaz de otras apps, entiende lo que ve y explica sus decisiones.**
+
+[⬇ Descargar APK (v0.1.0)](https://github.com/Anampa-dev/SwipeLab/releases/latest)
 El caso de uso: apps de citas. Configuras lo que buscas (género, edad, distancia, ciudad, si fuma, qué busca, hijos, palabras clave) y el agente evalúa cada perfil que aparece en pantalla, mostrando una tarjeta flotante con el porqué:
 
 ```
@@ -71,11 +73,12 @@ demo/    app de citas simulada con perfiles ficticios (dev.swipelab.demo)
 
 ## Instalar
 
-1. Descarga los APK desde la pestaña **Actions** (artefacto `swipelab-apks`) o compílalos:
-   ```bash
-   ./gradlew :agent:assembleDebug :demo:assembleDebug
-   ```
-2. Instala `agent-debug.apk` y `demo-debug.apk`.
+1. Descarga los APK de la [última versión](https://github.com/Anampa-dev/SwipeLab/releases/latest):
+   - [SwipeLab-Agent-v0.1.0.apk](https://github.com/Anampa-dev/SwipeLab/releases/download/v0.1.0/SwipeLab-Agent-v0.1.0.apk): el agente
+   - [SwipeLab-Demo-v0.1.0.apk](https://github.com/Anampa-dev/SwipeLab/releases/download/v0.1.0/SwipeLab-Demo-v0.1.0.apk): la app demo
+
+   O compílalos tú mismo con `./gradlew :agent:assembleDebug :demo:assembleDebug`.
+2. Instala los dos APK (Android 8.0 o superior).
 3. Abre **SwipeLab Agent** › *Abrir ajustes de accesibilidad* › activa **SwipeLab Agent**.
    - En Android 13+, si el interruptor aparece en gris: *Ajustes › Apps › SwipeLab Agent › ⋮ › Permitir ajustes restringidos*. Android lo bloquea por defecto en apps instaladas fuera de Play Store.
 4. Configura tus filtros y toca **Probar con la app demo**.
