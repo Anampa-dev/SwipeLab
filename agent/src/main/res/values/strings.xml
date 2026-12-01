@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SwipeLab Agent</string>
+    <string name="service_label">SwipeLab Agent</string>
+    <string name="service_description">Lee el perfil visible en las apps de citas que habilites, lo compara con tus filtros y muestra una tarjeta con la recomendación y el porqué. En apps reales solo sugiere; únicamente actúa por sí mismo en la app SwipeLab Demo. Todo se procesa en el teléfono, sin internet.</string>
+</resources>
