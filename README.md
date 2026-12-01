@@ -3,6 +3,7 @@
 **Un agente Android que lee la interfaz de otras apps, entiende lo que ve y explica sus decisiones.**
 
 [⬇ Descargar APK (v0.1.0)](https://github.com/Anampa-dev/SwipeLab/releases/latest)
+
 El caso de uso: apps de citas. Configuras lo que buscas (género, edad, distancia, ciudad, si fuma, qué busca, hijos, palabras clave) y el agente evalúa cada perfil que aparece en pantalla, mostrando una tarjeta flotante con el porqué:
 
 ```
