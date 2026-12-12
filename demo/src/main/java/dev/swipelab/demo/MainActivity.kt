@@ -56,7 +56,7 @@ private val Bg = Color(0xFF16141B)
 private val CardBg = Color(0xFF23202A)
 private val Muted = Color(0xFFA9A3B8)
 
-// Deben coincidir con TargetApps.DEMO_LIKE_DESC / DEMO_NOPE_DESC del agente.
+// Nombres accesibles de los botones: el agente los encuentra con ButtonMatcher, igual que en una app real.
 private const val LIKE_DESC = "Me gusta"
 private const val NOPE_DESC = "Pasar"
 

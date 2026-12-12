@@ -38,6 +38,14 @@ enum class UnknownPolicy(val label: String) {
     REVISAR("Avisarme"), ACEPTAR("Contar como sí"), DESCARTAR("Contar como no")
 }
 
+/** Cómo trabaja el agente en cada app. */
+enum class AppMode(val label: String) {
+    OFF("Apagado"), ASSIST("Asistente"), AUTO("Automático")
+}
+
+/** Posición de los botones ❤ y ✗ en pantalla, como fracción (0..1) del ancho y alto. */
+data class TapPoints(val likeX: Float, val likeY: Float, val nopeX: Float, val nopeY: Float)
+
 /**
  * Configuración completa del agente. Se guarda como JSON en SharedPreferences.
  * Edad: 18..80, donde 80 significa "sin límite superior".
@@ -55,12 +63,18 @@ data class Filters(
     val blockKeywords: List<String> = emptyList(),
     val unknownPolicy: UnknownPolicy = UnknownPolicy.REVISAR,
     val agentEnabled: Boolean = true,
-    val autoInDemo: Boolean = true,
+    val appModes: Map<String, AppMode> = TargetApps.defaultModes,
+    val taps: Map<String, TapPoints> = emptyMap(),
     val actionDelayMs: Int = 1500,
-    val enabledApps: Set<String> = TargetApps.all.map { it.pkg }.toSet(),
+    /** 0 = sin límite. Al llegar, el modo automático se pausa. */
+    val maxActions: Int = 100,
+    /** Desplazar el perfil para leer datos que no están a la vista. */
+    val deepRead: Boolean = true,
 ) {
     val ageFilterActive: Boolean get() = ageMin > AGE_FLOOR || ageMax < AGE_CEIL
     val ageMaxLabel: String get() = if (ageMax >= AGE_CEIL) "$AGE_CEIL+" else "$ageMax"
+
+    fun modeFor(pkg: String?): AppMode = appModes[pkg] ?: AppMode.OFF
 
     fun toJson(): String = JSONObject().apply {
         put("genders", JSONArray(genders.map { it.name }))
@@ -75,9 +89,15 @@ data class Filters(
         put("blockKeywords", JSONArray(blockKeywords))
         put("unknownPolicy", unknownPolicy.name)
         put("agentEnabled", agentEnabled)
-        put("autoInDemo", autoInDemo)
+        put("appModes", JSONObject().apply { appModes.forEach { (k, v) -> put(k, v.name) } })
+        put("taps", JSONObject().apply {
+            taps.forEach { (k, t) ->
+                put(k, JSONArray(listOf(t.likeX.toDouble(), t.likeY.toDouble(), t.nopeX.toDouble(), t.nopeY.toDouble())))
+            }
+        })
         put("actionDelayMs", actionDelayMs)
-        put("enabledApps", JSONArray(enabledApps.toList()))
+        put("maxActions", maxActions)
+        put("deepRead", deepRead)
     }.toString()
 
     companion object {
@@ -102,9 +122,20 @@ data class Filters(
                     blockKeywords = o.optJSONArray("blockKeywords").strings(),
                     unknownPolicy = enumOrNull<UnknownPolicy>(o.optString("unknownPolicy")) ?: d.unknownPolicy,
                     agentEnabled = o.optBoolean("agentEnabled", d.agentEnabled),
-                    autoInDemo = o.optBoolean("autoInDemo", d.autoInDemo),
+                    appModes = d.appModes + o.optJSONObject("appModes").entries { k, v ->
+                        enumOrNull<AppMode>(v as? String)?.let { k to it }
+                    },
+                    taps = o.optJSONObject("taps").entries { k, v ->
+                        (v as? JSONArray)?.takeIf { it.length() == 4 }?.let {
+                            k to TapPoints(
+                                it.getDouble(0).toFloat(), it.getDouble(1).toFloat(),
+                                it.getDouble(2).toFloat(), it.getDouble(3).toFloat(),
+                            )
+                        }
+                    },
                     actionDelayMs = o.optInt("actionDelayMs", d.actionDelayMs),
-                    enabledApps = o.optJSONArray("enabledApps")?.strings()?.toSet() ?: d.enabledApps,
+                    maxActions = o.optInt("maxActions", d.maxActions),
+                    deepRead = o.optBoolean("deepRead", d.deepRead),
                 )
             } catch (e: Exception) {
                 Filters()
@@ -115,6 +146,13 @@ data class Filters(
 
 private fun JSONArray?.strings(): List<String> =
     if (this == null) emptyList() else (0 until length()).map { getString(it) }
+
+private fun <T> JSONObject?.entries(map: (String, Any?) -> Pair<String, T>?): Map<String, T> {
+    if (this == null) return emptyMap()
+    val out = LinkedHashMap<String, T>()
+    keys().forEach { k -> map(k, opt(k))?.let { (key, value) -> out[key] = value } }
+    return out
+}
 
 private inline fun <reified T : Enum<T>> enumOrNull(name: String?): T? =
     enumValues<T>().firstOrNull { it.name == name }

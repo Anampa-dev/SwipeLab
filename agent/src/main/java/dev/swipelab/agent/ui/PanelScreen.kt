@@ -6,6 +6,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.provider.Settings
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -44,6 +45,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.swipelab.agent.data.FilterRepository
 import dev.swipelab.agent.engine.Decision
+import dev.swipelab.agent.model.AppMode
 import dev.swipelab.agent.model.Filters
 import dev.swipelab.agent.model.Gender
 import dev.swipelab.agent.model.KidsPref
@@ -63,6 +65,8 @@ fun PanelScreen(repo: FilterRepository) {
     val connected by AgentState.connected.collectAsStateWithLifecycle()
     val last by AgentState.last.collectAsStateWithLifecycle()
     val stats by AgentState.stats.collectAsStateWithLifecycle()
+    val paused by AgentState.paused.collectAsStateWithLifecycle()
+    val notice by AgentState.notice.collectAsStateWithLifecycle()
     val ctx = LocalContext.current
 
     var serviceEnabled by remember { mutableStateOf(isServiceEnabled(ctx)) }
@@ -83,18 +87,22 @@ fun PanelScreen(repo: FilterRepository) {
             agentEnabled = f.agentEnabled,
             onAgentEnabled = { on -> repo.update { it.copy(agentEnabled = on) } },
             onOpenSettings = { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-            onOpenDemo = { openDemo(ctx) },
+            onOpenDemo = { openApp(ctx, TargetApps.DEMO_PKG) },
+            paused = paused,
+            onPaused = { AgentState.setPaused(it) },
+            notice = notice,
             evaluated = stats.evaluated,
-            likes = stats.suggestedLike,
-            nopes = stats.suggestedNope,
-            autoActions = stats.autoLikes + stats.autoNopes,
+            autoLikes = stats.autoLikes,
+            autoNopes = stats.autoNopes,
+            maxActions = f.maxActions,
+            lastMethod = stats.lastMethod,
         )
 
+        AppsSection(f, repo)
         WhoSection(f, repo)
         LifestyleSection(f, repo)
         KeywordsSection(f, repo)
         BehaviourSection(f, repo)
-        AppsSection(f, repo)
         DiagnosticsSection(last)
 
         TextButton(onClick = { repo.reset(); AgentState.resetStats() }) {
@@ -124,15 +132,19 @@ private fun StatusSection(
     onAgentEnabled: (Boolean) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenDemo: () -> Unit,
+    paused: Boolean,
+    onPaused: (Boolean) -> Unit,
+    notice: String?,
     evaluated: Int,
-    likes: Int,
-    nopes: Int,
-    autoActions: Int,
+    autoLikes: Int,
+    autoNopes: Int,
+    maxActions: Int,
+    lastMethod: String?,
 ) {
     Section(
         title = if (serviceOn) "● Servicio activo" else "○ Servicio desactivado",
         subtitle = if (serviceOn) {
-            "Abre una app de citas habilitada y verás la tarjeta arriba."
+            "Abre una app de citas y verás la tarjeta arriba. En modo Automático aparece un botón ⏸ a la derecha para pausar."
         } else {
             "Actívalo en Ajustes › Accesibilidad › SwipeLab Agent. Si aparece en gris, ve a Información de la app › ⋮ › Permitir ajustes restringidos."
         },
@@ -143,12 +155,20 @@ private fun StatusSection(
             }
         }
         SwitchRow("Agente encendido", "Apágalo sin desactivar el servicio", agentEnabled, onAgentEnabled)
+        SwitchRow("Pausar automático", "También con el botón ⏸ flotante", paused, onPaused)
+        if (notice != null) {
+            Text("⚠ $notice", color = Warn, fontSize = 13.sp, modifier = Modifier.padding(top = 4.dp))
+        }
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
+        val limit = if (maxActions > 0) " de $maxActions" else ""
         Text(
-            "Esta sesión: $evaluated perfiles · ✓ $likes · ✗ $nopes · $autoActions acciones automáticas (demo)",
+            "Esta sesión: $evaluated perfiles leídos · ❤ $autoLikes · ✗ $autoNopes (${autoLikes + autoNopes}$limit acciones)",
             fontSize = 13.sp,
             color = Muted,
         )
+        if (lastMethod != null) {
+            Text("Última acción por: $lastMethod", fontSize = 12.sp, color = Muted)
+        }
         Spacer(Modifier.height(8.dp))
         OutlinedButton(onClick = onOpenDemo, modifier = Modifier.fillMaxWidth()) {
             Text("Probar con la app demo")
@@ -226,31 +246,72 @@ private fun BehaviourSection(f: Filters, repo: FilterRepository) {
         HorizontalDivider(Modifier.padding(vertical = 12.dp))
 
         SwitchRow(
-            title = "Modo automático en la demo",
-            subtitle = "En SwipeLab Demo el agente toca ✗ o ❤ por sí mismo. En apps reales siempre decides tú.",
-            checked = f.autoInDemo,
-        ) { on -> repo.update { it.copy(autoInDemo = on) } }
-        if (f.autoInDemo) {
-            FieldLabel("Pausa antes de actuar", "${"%.1f".format(f.actionDelayMs / 1000f)} s")
-            Slider(
-                value = f.actionDelayMs.toFloat(),
-                onValueChange = { v -> repo.update { it.copy(actionDelayMs = (v / 100).roundToInt() * 100) } },
-                valueRange = 500f..4000f,
-            )
-        }
+            title = "Leer el perfil completo",
+            subtitle = "En automático, si falta un dato desplaza el perfil para buscarlo antes de decidir.",
+            checked = f.deepRead,
+        ) { on -> repo.update { it.copy(deepRead = on) } }
+
+        FieldLabel("Espera antes de cada toque", "${"%.1f".format(f.actionDelayMs / 1000f)} s")
+        Slider(
+            value = f.actionDelayMs.toFloat(),
+            onValueChange = { v -> repo.update { it.copy(actionDelayMs = (v / 100).roundToInt() * 100) } },
+            valueRange = 500f..6000f,
+        )
+
+        FieldLabel("Parar después de", if (f.maxActions == 0) "sin límite" else "${f.maxActions} acciones")
+        Slider(
+            value = f.maxActions.toFloat(),
+            onValueChange = { v -> repo.update { it.copy(maxActions = (v / 10).roundToInt() * 10) } },
+            valueRange = 0f..500f,
+        )
     }
 }
 
 @Composable
 private fun AppsSection(f: Filters, repo: FilterRepository) {
-    Section("Apps donde trabaja", "En las demás apps el agente no lee nada.") {
-        TargetApps.all.forEach { app ->
-            SwitchRow(
-                title = app.label,
-                subtitle = if (app.autoAllowed) "Asistente + automático" else "Solo asistente",
-                checked = app.pkg in f.enabledApps,
-            ) { on ->
-                repo.update { it.copy(enabledApps = if (on) it.enabledApps + app.pkg else it.enabledApps - app.pkg) }
+    val ctx = LocalContext.current
+    Section(
+        "Apps y modo",
+        "Asistente: te muestra la recomendación y tocas tú. Automático: toca ❤ o ✗ por ti. " +
+            "Ojo: las apps de citas prohíben la automatización en sus términos y pueden suspender tu cuenta.",
+    ) {
+        TargetApps.all.forEachIndexed { i, app ->
+            if (i > 0) HorizontalDivider(Modifier.padding(vertical = 10.dp))
+            val installed = remember(app.pkg) { isInstalled(ctx, app.pkg) }
+            val mode = f.modeFor(app.pkg)
+            Row(Modifier.fillMaxWidth().padding(bottom = 6.dp)) {
+                Text(app.label, fontSize = 15.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+                if (!installed) Text("no instalada", fontSize = 12.sp, color = Muted)
+            }
+            SingleChips(AppMode.entries, mode, { it.label }) { m ->
+                repo.update { it.copy(appModes = it.appModes + (app.pkg to m)) }
+            }
+            if (mode == AppMode.AUTO && app.pkg != TargetApps.DEMO_PKG) {
+                val calibrated = f.taps[app.pkg] != null
+                Text(
+                    if (calibrated) {
+                        "Botones calibrados ✓"
+                    } else {
+                        "Sin calibrar: buscará los botones por su nombre y, si no los encuentra, deslizará la tarjeta. Calibrar es lo más fiable."
+                    },
+                    fontSize = 12.sp,
+                    color = if (calibrated) Good else Muted,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                Row {
+                    TextButton(
+                        enabled = installed,
+                        onClick = {
+                            AgentState.requestCalibration(app.pkg)
+                            openApp(ctx, app.pkg)
+                        },
+                    ) { Text(if (calibrated) "Volver a calibrar" else "Calibrar botones") }
+                    if (calibrated) {
+                        TextButton(onClick = { repo.update { it.copy(taps = it.taps - app.pkg) } }) {
+                            Text("Borrar", color = Muted)
+                        }
+                    }
+                }
             }
         }
     }
@@ -330,7 +391,15 @@ private fun isServiceEnabled(ctx: Context): Boolean {
     return enabled.split(':').any { entry -> names.any { it.equals(entry, ignoreCase = true) } }
 }
 
-private fun openDemo(ctx: Context) {
-    val intent = ctx.packageManager.getLaunchIntentForPackage(TargetApps.DEMO_PKG)
-    if (intent != null) ctx.startActivity(intent)
+private fun isInstalled(ctx: Context, pkg: String): Boolean =
+    ctx.packageManager.getLaunchIntentForPackage(pkg) != null
+
+private fun openApp(ctx: Context, pkg: String) {
+    val intent = ctx.packageManager.getLaunchIntentForPackage(pkg)
+    if (intent != null) {
+        ctx.startActivity(intent)
+    } else {
+        AgentState.finishCalibration()
+        Toast.makeText(ctx, "${TargetApps.label(pkg)} no está instalada", Toast.LENGTH_SHORT).show()
+    }
 }

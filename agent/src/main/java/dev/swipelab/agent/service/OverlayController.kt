@@ -1,38 +1,58 @@
 package dev.swipelab.agent.service
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import dev.swipelab.agent.engine.Decision
-import dev.swipelab.agent.engine.Evaluation
+import dev.swipelab.agent.model.TapPoints
 
 /**
- * Tarjeta flotante encima de la app de citas. Usa TYPE_ACCESSIBILITY_OVERLAY,
- * así que no necesita el permiso "mostrar sobre otras apps". No recibe toques:
- * nunca bloquea la app de debajo.
+ * Ventanas del agente encima de la app de citas (TYPE_ACCESSIBILITY_OVERLAY, sin permiso extra):
+ * - Tarjeta con la decisión y el porqué. No recibe toques.
+ * - Botón redondo ⏸/▶ para pausar el modo automático.
+ * - Pantalla de calibración: registra dónde están ❤ y ✗.
  */
-class OverlayController(private val context: Context) {
-
+class OverlayController(
+    private val context: Context,
+    private val onPauseToggle: () -> Unit,
+) {
     private val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-    private var root: FrameLayout? = null
-    private lateinit var card: LinearLayout
+
+    private var card: FrameLayout? = null
     private lateinit var badge: TextView
     private lateinit var reasons: TextView
     private lateinit var footer: TextView
 
+    private var pauseButton: TextView? = null
+    private var calibration: View? = null
+
+    val isCalibrating: Boolean get() = calibration != null
+
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
-    private fun ensureAttached() {
-        if (root != null) return
+    /** Tamaño real de la pantalla en px (el mismo sistema de coordenadas que usan los gestos). */
+    @Suppress("DEPRECATION")
+    fun screenSize(): Point = Point().also { wm.defaultDisplay.getRealSize(it) }
+
+    private fun rounded(color: String, radiusDp: Int, stroke: Boolean = false) = GradientDrawable().apply {
+        cornerRadius = dp(radiusDp).toFloat()
+        setColor(Color.parseColor(color))
+        if (stroke) setStroke(dp(1), Color.parseColor("#55FFFFFF"))
+    }
+
+    private fun ensureCard() {
+        if (card != null) return
 
         badge = TextView(context).apply {
             setTextColor(Color.WHITE)
@@ -51,14 +71,10 @@ class OverlayController(private val context: Context) {
             setPadding(0, dp(6), 0, 0)
         }
 
-        card = LinearLayout(context).apply {
+        val inner = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(12), dp(14), dp(12))
-            background = GradientDrawable().apply {
-                cornerRadius = dp(18).toFloat()
-                setColor(Color.parseColor("#E6141219"))
-                setStroke(dp(1), Color.parseColor("#55FFFFFF"))
-            }
+            background = rounded("#E6141219", 18, stroke = true)
             addView(badge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
             addView(reasons)
             addView(footer)
@@ -66,7 +82,7 @@ class OverlayController(private val context: Context) {
 
         val container = FrameLayout(context).apply {
             setPadding(dp(12), 0, dp(12), 0)
-            addView(card, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(inner, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
 
         val lp = WindowManager.LayoutParams(
@@ -83,45 +99,136 @@ class OverlayController(private val context: Context) {
         }
 
         wm.addView(container, lp)
-        root = container
+        card = container
     }
 
-    fun show(evaluation: Evaluation, appLabel: String, autoMode: Boolean, delayMs: Int) {
-        ensureAttached()
-
-        val color = when (evaluation.decision) {
-            Decision.LIKE -> "#2E7D32"
-            Decision.NOPE -> "#C62828"
-            Decision.REVIEW -> "#B26A00"
+    private fun ensurePauseButton() {
+        if (pauseButton != null) return
+        val button = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            gravity = Gravity.CENTER
+            background = rounded("#E6141219", 28, stroke = true)
+            setOnClickListener { onPauseToggle() }
+            contentDescription = "Pausar o reanudar SwipeLab"
         }
-        badge.text = if (evaluation.decision == Decision.REVIEW) {
-            evaluation.decision.label
-        } else {
-            "${evaluation.decision.label} · ${evaluation.score}%"
+        val lp = WindowManager.LayoutParams(
+            dp(52), dp(52),
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            x = dp(10)
         }
-        badge.background = GradientDrawable().apply {
-            cornerRadius = dp(12).toFloat()
-            setColor(Color.parseColor(color))
+        wm.addView(button, lp)
+        pauseButton = button
+    }
+
+    fun show(badgeText: String, badgeColor: String, reasonsText: String, footerText: String) {
+        ensureCard()
+        badge.text = badgeText
+        badge.background = rounded(badgeColor, 12)
+        reasons.text = reasonsText
+        footer.text = footerText
+        card?.visibility = View.VISIBLE
+    }
+
+    /** null = esconder el botón (modo asistente). */
+    fun setPauseButton(paused: Boolean?) {
+        if (paused == null) {
+            pauseButton?.visibility = View.GONE
+            return
         }
-
-        reasons.text = evaluation.summary
-
-        footer.text = when {
-            autoMode && evaluation.decision != Decision.REVIEW ->
-                "$appLabel · Automático: actúa en ${"%.1f".format(delayMs / 1000f)} s"
-            autoMode -> "$appLabel · Automático: faltan datos, decide tú"
-            else -> "$appLabel · Asistente: tú decides"
-        }
-
-        root?.visibility = View.VISIBLE
+        ensurePauseButton()
+        pauseButton?.text = if (paused) "▶" else "⏸"
+        pauseButton?.visibility = View.VISIBLE
     }
 
     fun hide() {
-        root?.visibility = View.GONE
+        card?.visibility = View.GONE
+        pauseButton?.visibility = View.GONE
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    fun startCalibration(appLabel: String, onDone: (TapPoints) -> Unit, onCancel: () -> Unit) {
+        if (calibration != null) return
+        hide()
+        val size = screenSize()
+
+        val message = TextView(context).apply {
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            background = rounded("#F0141219", 18, stroke = true)
+            text = "Calibrando $appLabel\n\n1 de 2 · Toca el botón ❤ (like)"
+        }
+        val cancel = TextView(context).apply {
+            setTextColor(Color.parseColor("#FFB74D"))
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            text = "Cancelar"
+        }
+        val top = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(message)
+            addView(cancel)
+        }
+        val frame = FrameLayout(context).apply {
+            setBackgroundColor(Color.parseColor("#66000000"))
+            addView(
+                top,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP)
+                    .apply { setMargins(dp(20), dp(90), dp(20), 0) },
+            )
+        }
+
+        var likePoint: Pair<Float, Float>? = null
+        cancel.setOnClickListener {
+            removeCalibration()
+            onCancel()
+        }
+        frame.setOnTouchListener { _, e ->
+            if (e.action == MotionEvent.ACTION_UP) {
+                val x = e.rawX / size.x
+                val y = e.rawY / size.y
+                val first = likePoint
+                if (first == null) {
+                    likePoint = x to y
+                    message.text = "Calibrando $appLabel\n\n2 de 2 · Ahora toca el botón ✗ (pasar)"
+                } else {
+                    removeCalibration()
+                    onDone(TapPoints(first.first, first.second, x, y))
+                }
+            }
+            true
+        }
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        )
+        wm.addView(frame, lp)
+        calibration = frame
+    }
+
+    fun removeCalibration() {
+        calibration?.let { runCatching { wm.removeView(it) } }
+        calibration = null
     }
 
     fun destroy() {
-        root?.let { runCatching { wm.removeView(it) } }
-        root = null
+        removeCalibration()
+        card?.let { runCatching { wm.removeView(it) } }
+        pauseButton?.let { runCatching { wm.removeView(it) } }
+        card = null
+        pauseButton = null
     }
 }

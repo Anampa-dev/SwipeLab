@@ -25,7 +25,11 @@ data class SessionStats(
     val review: Int = 0,
     val autoLikes: Int = 0,
     val autoNopes: Int = 0,
-)
+    /** Cómo se hizo la última acción: botón, toque calibrado o deslizar. */
+    val lastMethod: String? = null,
+) {
+    val autoActions: Int get() = autoLikes + autoNopes
+}
 
 /** Estado en memoria compartido entre el servicio y el panel (mismo proceso). */
 object AgentState {
@@ -38,8 +42,37 @@ object AgentState {
     private val _stats = MutableStateFlow(SessionStats())
     val stats: StateFlow<SessionStats> = _stats.asStateFlow()
 
+    private val _paused = MutableStateFlow(false)
+    val paused: StateFlow<Boolean> = _paused.asStateFlow()
+
+    /** Mensaje para el usuario cuando el automático se detuvo solo (límite, botones no encontrados). */
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice.asStateFlow()
+
+    /** App en la que se está calibrando la posición de los botones. */
+    private val _calibrating = MutableStateFlow<String?>(null)
+    val calibrating: StateFlow<String?> = _calibrating.asStateFlow()
+
     fun setConnected(value: Boolean) {
         _connected.value = value
+    }
+
+    fun setPaused(value: Boolean) {
+        _paused.value = value
+        if (!value) _notice.value = null
+    }
+
+    fun pauseWithNotice(message: String) {
+        _notice.value = message
+        _paused.value = true
+    }
+
+    fun requestCalibration(pkg: String) {
+        _calibrating.value = pkg
+    }
+
+    fun finishCalibration() {
+        _calibrating.value = null
     }
 
     fun publish(snapshot: LiveSnapshot, isNewProfile: Boolean) {
@@ -54,11 +87,11 @@ object AgentState {
         }
     }
 
-    fun recordAutoAction(decision: Decision) {
+    fun recordAutoAction(decision: Decision, method: String) {
         _stats.update {
             when (decision) {
-                Decision.LIKE -> it.copy(autoLikes = it.autoLikes + 1)
-                Decision.NOPE -> it.copy(autoNopes = it.autoNopes + 1)
+                Decision.LIKE -> it.copy(autoLikes = it.autoLikes + 1, lastMethod = method)
+                Decision.NOPE -> it.copy(autoNopes = it.autoNopes + 1, lastMethod = method)
                 Decision.REVIEW -> it
             }
         }
@@ -66,5 +99,6 @@ object AgentState {
 
     fun resetStats() {
         _stats.value = SessionStats()
+        _notice.value = null
     }
 }

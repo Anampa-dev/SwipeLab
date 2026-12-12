@@ -16,8 +16,11 @@ data class Profile(
     /** Una pantalla sin edad visible no la tratamos como perfil. */
     val looksLikeProfile: Boolean get() = age != null
 
-    /** Identifica a "esta persona" para no actuar dos veces sobre el mismo perfil. */
-    val key: String get() = "$name|$age|$city|$distanceKm"
+    /**
+     * Identifica a "esta persona" para no actuar dos veces sobre el mismo perfil.
+     * Solo nombre y edad: la ciudad o la distancia pueden aparecer recién al desplazar.
+     */
+    val key: String get() = "$name|$age"
 
     /** Cambia también cuando aparecen más datos al hacer scroll. */
     val signature: String get() = "$key|${fullText.hashCode()}"

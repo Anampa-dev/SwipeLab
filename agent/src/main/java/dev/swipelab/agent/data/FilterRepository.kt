@@ -25,7 +25,8 @@ class FilterRepository private constructor(context: Context) {
         prefs.edit().putString(KEY, next.toJson()).apply()
     }
 
-    fun reset() = update { Filters(enabledApps = it.enabledApps, agentEnabled = it.agentEnabled) }
+    /** Restablece los filtros, pero conserva el modo de cada app y la calibración. */
+    fun reset() = update { Filters(appModes = it.appModes, taps = it.taps, agentEnabled = it.agentEnabled) }
 
     companion object {
         private const val KEY = "filters_json"

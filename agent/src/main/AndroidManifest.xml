@@ -5,6 +5,11 @@
 
     <queries>
         <package android:name="dev.swipelab.demo" />
+        <package android:name="com.bumble.app" />
+        <package android:name="com.badoo.mobile" />
+        <package android:name="com.tinder" />
+        <package android:name="co.hinge.app" />
+        <package android:name="com.okcupid.okcupid" />
     </queries>
 
     <application
