@@ -2,23 +2,29 @@ package dev.swipelab.agent.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
-import dev.swipelab.agent.data.FilterRepository
+import dev.swipelab.agent.ai.LocalModel
+import dev.swipelab.agent.ai.ModelStatus
+import dev.swipelab.agent.data.HistoryEntry
+import dev.swipelab.agent.data.HistoryStore
+import dev.swipelab.agent.data.SettingsRepository
 import dev.swipelab.agent.engine.ButtonCandidate
 import dev.swipelab.agent.engine.ButtonMatcher
 import dev.swipelab.agent.engine.Decision
-import dev.swipelab.agent.engine.Evaluation
+import dev.swipelab.agent.engine.Judgment
 import dev.swipelab.agent.engine.ProfileExtractor
-import dev.swipelab.agent.engine.RuleEngine
-import dev.swipelab.agent.engine.Verdict
+import dev.swipelab.agent.model.AgentSettings
 import dev.swipelab.agent.model.AppMode
-import dev.swipelab.agent.model.Filters
+import dev.swipelab.agent.model.PhotoNav
 import dev.swipelab.agent.model.Profile
 import dev.swipelab.agent.model.TargetApps
 import kotlinx.coroutines.MainScope
@@ -29,20 +35,22 @@ import kotlinx.coroutines.launch
  * El agente.
  *
  * 1. Cualquier evento de accesibilidad agenda una revisión (con debounce).
- * 2. Si la ventana activa es una app con modo Asistente o Automático, lee el texto visible.
- * 3. En automático, si faltan datos, desplaza el perfil para leerlo completo.
- * 4. Aplica tus filtros y muestra la tarjeta con el porqué.
- * 5. En automático toca ❤ o ✗: primero busca el botón por su nombre, luego usa los
- *    puntos calibrados y, si no hay, desliza la tarjeta. Después verifica que pasó
- *    al siguiente perfil; si no, reintenta una vez y si no, se pausa y avisa.
+ * 2. Si la ventana activa es una app con modo Asistente o Automático y se ve un perfil
+ *    (nombre y edad), captura la pantalla: en automático, varias fotos (las va pasando).
+ * 3. La IA local (Gemma, dentro del teléfono) mira las capturas y el texto, y lo compara
+ *    con lo que escribiste que buscas. Responde ❤ o ✗ y el porqué.
+ * 4. Muestra la tarjeta con la decisión. En automático toca ❤ o ✗: primero busca el botón
+ *    por su nombre, luego usa los puntos calibrados y, si no hay, desliza la tarjeta.
+ *    Después verifica que pasó al siguiente perfil; si no, reintenta una vez y se pausa.
  *
- * En las apps con modo Apagado (y en cualquier otra app) no lee nada.
+ * En las apps con modo Apagado (y en cualquier otra app) no lee ni captura nada.
  */
 class SwipeAgentService : AccessibilityService() {
 
     private val handler = Handler(Looper.getMainLooper())
     private val scope = MainScope()
-    private lateinit var repo: FilterRepository
+    private lateinit var repo: SettingsRepository
+    private lateinit var history: HistoryStore
     private lateinit var overlay: OverlayController
 
     private var lastSignature: String? = null
@@ -52,8 +60,9 @@ class SwipeAgentService : AccessibilityService() {
     private var busy = false
 
     private val attempts = HashMap<String, Int>()
-    private val deepCache = object : LinkedHashMap<String, List<String>>() {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<String>>?) = size > 30
+    /** Decisiones ya tomadas por la IA, por perfil (nombre|edad). */
+    private val judgments = object : LinkedHashMap<String, Judgment>() {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Judgment>?) = size > 60
     }
 
     private val evaluateRunnable = Runnable { evaluateNow() }
@@ -62,7 +71,9 @@ class SwipeAgentService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        repo = FilterRepository.get(this)
+        repo = SettingsRepository.get(this)
+        history = HistoryStore.get(this)
+        LocalModel.refresh(this)
         overlay = OverlayController(this) { AgentState.setPaused(!AgentState.paused.value) }
         AgentState.setConnected(true)
 
@@ -74,19 +85,25 @@ class SwipeAgentService : AccessibilityService() {
             }
         }
         scope.launch { AgentState.calibrating.collect { scheduleEvaluate() } }
-        scope.launch { repo.filters.collect { lastSignature = null; scheduleEvaluate() } }
+        scope.launch {
+            var lastDescription = repo.current.description
+            repo.settings.collect {
+                // Si cambias lo que buscas, la IA vuelve a juzgar desde cero.
+                if (it.description != lastDescription) {
+                    lastDescription = it.description
+                    judgments.clear()
+                }
+                lastSignature = null
+                scheduleEvaluate()
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString() ?: return
-        if (pkg == packageName) {
-            // Nuestro propio panel o nuestras ventanas flotantes: no hay nada que leer.
-            if (!overlay.isCalibrating && event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-                handler.removeCallbacks(evaluateRunnable)
-                hideOverlay()
-            }
-            return
-        }
+        if (event?.packageName == null) return
+        // También llegan eventos de nuestras propias ventanas flotantes (tarjeta, ⏸).
+        // No se tratan aparte: evaluateNow() mira cuál es la ventana activa de verdad
+        // y solo esconde la tarjeta si es nuestro panel.
         scheduleEvaluate()
     }
 
@@ -116,23 +133,20 @@ class SwipeAgentService : AccessibilityService() {
         }
 
         val screen = collectScreen(root)
-        var profile = ProfileExtractor.extract(screen.lines)
+        val profile = ProfileExtractor.extract(screen.lines)
+        if (profile.ambiguous) {
+            // Dos perfiles a la vez = la tarjeta se está animando. Esperamos a que termine.
+            scheduleEvaluate(SETTLE_MS)
+            return
+        }
         if (!profile.looksLikeProfile) {
             hideOverlay()
             return
         }
-        deepCache[profile.key]?.let { cached -> profile = ProfileExtractor.extract(merge(cached, screen.lines)) }
 
-        val evaluation = RuleEngine.evaluate(profile, f)
         val auto = mode == AppMode.AUTO
         val paused = AgentState.paused.value
         val appLabel = TargetApps.label(pkg)
-
-        val missingData = evaluation.checks.any { it.verdict == Verdict.UNKNOWN }
-        if (auto && !paused && f.deepRead && missingData && profile.key !in deepCache) {
-            startDeepRead(pkg, profile.key, screen.lines, appLabel)
-            return
-        }
 
         val limitReached = f.maxActions > 0 && AgentState.stats.value.autoActions >= f.maxActions
         if (auto && limitReached && !paused) {
@@ -140,43 +154,202 @@ class SwipeAgentService : AccessibilityService() {
             return // el cambio de pausa vuelve a evaluar
         }
 
-        val signature = profile.signature + "|" + f.hashCode() + "|" + paused
-        if (signature != lastSignature) {
-            lastSignature = signature
-            render(evaluation, appLabel, auto, paused, f)
-            val isNew = profile.key != lastProfileKey
-            lastProfileKey = profile.key
-            AgentState.publish(LiveSnapshot(appLabel, screen.debug, profile, evaluation, auto), isNew)
+        val judgment = judgments[profile.key]
+        if (judgment == null) {
+            when {
+                auto && paused -> showStatus("⏸ EN PAUSA", "Toca ▶ para seguir", appLabel, auto)
+                !modelOnDisk() -> showStatus(
+                    "⬇ FALTA LA IA", "Descárgala desde el panel de SwipeLab (una sola vez).", appLabel, auto,
+                )
+                else -> startAnalysis(pkg, profile, screen.lines, photos = if (auto) f.photosPerProfile else 1)
+            }
+            return
         }
 
-        if (auto && !paused && evaluation.decision != Decision.REVIEW && profile.key != lastActedKey) {
+        val signature = profile.key + "|" + judgment + "|" + f.hashCode() + "|" + paused
+        if (signature != lastSignature) {
+            lastSignature = signature
+            render(judgment, appLabel, auto, paused, f)
+            val isNew = profile.key != lastProfileKey
+            lastProfileKey = profile.key
+            AgentState.publish(LiveSnapshot(appLabel, screen.debug, profile, judgment, auto), isNew)
+        }
+
+        if (auto && !paused && judgment.decision != Decision.REVIEW && profile.key != lastActedKey) {
             lastActedKey = profile.key
-            scheduleAction(evaluation.decision, profile.key, pkg, f.actionDelayMs.toLong())
+            scheduleAction(judgment.decision, profile.key, pkg, f.actionDelayMs.toLong())
         }
     }
 
-    private fun render(e: Evaluation, appLabel: String, auto: Boolean, paused: Boolean, f: Filters) {
-        val (badgeColor, badgeText) = when (e.decision) {
-            Decision.LIKE -> "#2E7D32" to "${e.decision.label} · ${e.score}%"
-            Decision.NOPE -> "#C62828" to "${e.decision.label} · ${e.score}%"
-            Decision.REVIEW -> "#B26A00" to e.decision.label
+    private fun modelOnDisk(): Boolean = when (LocalModel.status.value) {
+        is ModelStatus.Loaded, ModelStatus.Loading, ModelStatus.Ready -> true
+        else -> LocalModel.isOnDisk(this)
+    }
+
+    private fun render(j: Judgment, appLabel: String, auto: Boolean, paused: Boolean, f: AgentSettings) {
+        val badgeColor = when (j.decision) {
+            Decision.LIKE -> "#2E7D32"
+            Decision.NOPE -> "#C62828"
+            Decision.REVIEW -> "#B26A00"
         }
         val seconds = "%.1f".format(f.actionDelayMs / 1000f)
         val footer = when {
             !auto -> "$appLabel · Asistente: tú decides"
             paused -> AgentState.notice.value?.let { "$appLabel · En pausa: $it" } ?: "$appLabel · En pausa"
-            e.decision == Decision.REVIEW -> "$appLabel · Automático: faltan datos, decide tú"
-            e.decision == Decision.LIKE -> "$appLabel · Automático: ❤ en $seconds s"
+            j.decision == Decision.REVIEW -> "$appLabel · Automático: la IA no está segura, decide tú"
+            j.decision == Decision.LIKE -> "$appLabel · Automático: ❤ en $seconds s"
             else -> "$appLabel · Automático: ✗ en $seconds s"
         }
-        overlay.show(badgeText, badgeColor, e.summary, footer)
+        overlay.show(j.decision.label, badgeColor, j.reason.ifEmpty { "Sin motivo" }, footer)
         overlay.setPauseButton(if (auto) paused else null)
+    }
+
+    private fun showStatus(badge: String, text: String, appLabel: String, auto: Boolean) {
+        lastSignature = null
+        overlay.show(badge, "#455A64", text, appLabel)
+        overlay.setPauseButton(if (auto) AgentState.paused.value else null)
     }
 
     private fun hideOverlay() {
         lastSignature = null
         cancelPendingAction()
         if (::overlay.isInitialized) overlay.hide()
+    }
+
+    // ---------------------------------------------------------------- análisis con IA
+
+    /**
+     * Captura [photos] pantallazos del perfil (pasando las fotos), luego pide a la IA
+     * que decida. Mientras tanto el agente no hace nada más ([busy]).
+     */
+    private fun startAnalysis(pkg: String, profile: Profile, initialLines: List<String>, photos: Int) {
+        busy = true
+        cancelPendingAction()
+        val appLabel = TargetApps.label(pkg)
+        val nav = TargetApps.find(pkg)?.photoNav ?: PhotoNav.SCROLL
+        val shots = ArrayList<ByteArray>(photos)
+        val lines = ArrayList(initialLines)
+        var thumb: ByteArray? = null
+        var scrolled = 0
+
+        fun abort() {
+            busy = false
+            lastSignature = null
+            scheduleEvaluate(SETTLE_MS)
+        }
+
+        fun judge() {
+            overlay.setCaptureMode(false)
+            overlay.show("🤖 PENSANDO…", "#455A64", "La IA está mirando ${shots.size} foto(s) de ${profile.name}", appLabel)
+            AgentState.publish(LiveSnapshot(appLabel, lines, profile, null, true), countIt = false)
+            val description = repo.current.description
+            val text = lines.joinToString("\n")
+            scope.launch {
+                val j = try {
+                    LocalModel.judge(this@SwipeAgentService, shots, description, text)
+                } catch (t: Throwable) {
+                    Log.w(TAG, "la IA falló", t)
+                    Judgment(Decision.REVIEW, "La IA falló: ${t.message ?: t.javaClass.simpleName}")
+                }
+                judgments[profile.key] = j
+                if (j.decision != Decision.REVIEW) {
+                    history.add(
+                        HistoryEntry(profile.name ?: "?", profile.age, appLabel, j.decision, j.reason, null, System.currentTimeMillis()),
+                        thumb,
+                    )
+                }
+                busy = false
+                lastSignature = null
+                scheduleEvaluate(0)
+            }
+        }
+
+        fun scrollBackThenJudge() {
+            val node = if (scrolled > 0) findVerticalScrollable(pkg) else null
+            if (node == null || !scroll(node, down = false)) {
+                judge()
+                return
+            }
+            scrolled--
+            handler.postDelayed({ scrollBackThenJudge() }, 250)
+        }
+
+        // Declarada antes porque capture() y next() se llaman entre sí.
+        lateinit var next: (Int) -> Unit
+
+        fun capture(i: Int) {
+            overlay.show("🤖 MIRANDO", "#455A64", "Foto ${i + 1} de $photos · ${profile.name}", appLabel)
+            overlay.setCaptureMode(true)
+            handler.postDelayed({
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                    override fun onSuccess(result: ScreenshotResult) {
+                        val bmp = result.hardwareBuffer.use { hb ->
+                            Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, false)
+                        }
+                        overlay.setCaptureMode(false)
+                        if (bmp == null) return onFailure(-1)
+                        shots += Screenshots.forAi(bmp)
+                        if (i == 0) thumb = Screenshots.thumbnail(bmp)
+                        bmp.recycle()
+                        next(i + 1)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        overlay.setCaptureMode(false)
+                        Log.w(TAG, "captura falló: $errorCode")
+                        if (shots.isEmpty()) {
+                            judgments[profile.key] = Judgment(Decision.REVIEW, "No pude capturar la pantalla (error $errorCode)")
+                            abort()
+                        } else {
+                            scrollBackThenJudge()
+                        }
+                    }
+                })
+            }, CAPTURE_HIDE_MS)
+        }
+
+        /** Pasa a la siguiente foto y la captura, o termina y juzga. */
+        next = next@{ i ->
+            if (i >= photos) {
+                scrollBackThenJudge()
+                return@next
+            }
+            val moved = when (nav) {
+                PhotoNav.TAP_RIGHT -> tapAt(0.82f, 0.38f)
+                PhotoNav.SCROLL -> findVerticalScrollable(pkg)?.let { scroll(it, down = true) }?.also { if (it) scrolled++ } ?: false
+            }
+            if (!moved) {
+                scrollBackThenJudge()
+                return@next
+            }
+            handler.postDelayed({
+                val root = rootInActiveWindow
+                if (root?.packageName?.toString() != pkg) {
+                    abort()
+                    return@postDelayed
+                }
+                val now = collectScreen(root).lines
+                val p = ProfileExtractor.extract(now)
+                if (p.looksLikeProfile && p.key != profile.key) {
+                    // El toque cambió de perfil (o la app se movió): empezar de nuevo.
+                    abort()
+                    return@postDelayed
+                }
+                now.forEach { if (it !in lines) lines += it }
+                capture(i)
+            }, PHOTO_SETTLE_MS)
+        }
+
+        capture(0)
+    }
+
+    private fun tapAt(fx: Float, fy: Float): Boolean {
+        val size = overlay.screenSize()
+        val path = Path().apply { moveTo(fx * size.x, fy * size.y) }
+        return dispatchGesture(
+            GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(path, 0, 50)).build(),
+            null, null,
+        )
     }
 
     // ---------------------------------------------------------------- calibración
@@ -208,51 +381,6 @@ class SwipeAgentService : AccessibilityService() {
             )
         }
         return true
-    }
-
-    // ---------------------------------------------------------------- lectura completa
-
-    /** Desplaza el perfil hacia abajo para leer lo que no está a la vista y vuelve arriba. */
-    private fun startDeepRead(pkg: String, key: String, initial: List<String>, appLabel: String) {
-        busy = true
-        cancelPendingAction()
-        overlay.show("… LEYENDO", "#455A64", "Revisando el perfil completo", "$appLabel · Automático")
-        val acc = ArrayList(initial)
-
-        fun finish() {
-            busy = false
-            deepCache[key] = acc.toList()
-            lastSignature = null
-            scheduleEvaluate(SETTLE_MS)
-        }
-
-        fun scrollBack(remaining: Int) {
-            val node = findVerticalScrollable(pkg)
-            if (remaining <= 0 || node == null || !scroll(node, down = false)) {
-                finish()
-                return
-            }
-            handler.postDelayed({ scrollBack(remaining - 1) }, 250)
-        }
-
-        fun step(done: Int) {
-            val node = findVerticalScrollable(pkg)
-            if (done >= MAX_SCROLLS || node == null || !scroll(node, down = true)) {
-                scrollBack(done + 1)
-                return
-            }
-            handler.postDelayed({
-                val root = rootInActiveWindow
-                if (root?.packageName?.toString() != pkg) {
-                    finish()
-                    return@postDelayed
-                }
-                collectScreen(root).lines.forEach { if (it !in acc) acc += it }
-                step(done + 1)
-            }, 450)
-        }
-
-        step(0)
     }
 
     private fun findVerticalScrollable(pkg: String): AccessibilityNodeInfo? {
@@ -312,12 +440,22 @@ class SwipeAgentService : AccessibilityService() {
         if (AgentState.paused.value || !f.agentEnabled || f.modeFor(pkg) != AppMode.AUTO) return
         val root = rootInActiveWindow ?: return
         if (root.packageName?.toString() != pkg) return
-        if (currentKey(root) != key) return // el perfil cambió mientras esperábamos
+        val now = ProfileExtractor.extract(collectScreen(root).lines)
+        if (now.ambiguous) { // la tarjeta se está animando: reintentar en un momento
+            scheduleAction(decision, key, pkg, SETTLE_MS)
+            return
+        }
+        if (now.key != key) { // el perfil cambió mientras esperábamos: volver a evaluar
+            lastActedKey = null
+            scheduleEvaluate()
+            return
+        }
 
         val like = decision == Decision.LIKE
         val method = clickByName(root, like) ?: tapCalibrated(pkg, like, f) ?: swipeCard(like)
         AgentState.recordAutoAction(decision, method)
-        deepCache.remove(key)
+        lastSignature = null
+        scheduleEvaluate(AFTER_ACTION_MS) // no esperar a que la app avise: leer el siguiente perfil
         handler.postDelayed({ verifyAdvanced(key, pkg) }, VERIFY_MS)
     }
 
@@ -326,6 +464,7 @@ class SwipeAgentService : AccessibilityService() {
         val root = rootInActiveWindow ?: return
         if (root.packageName?.toString() != pkg || currentKey(root) != key) {
             attempts.remove(key)
+            scheduleEvaluate()
             return
         }
         val tries = (attempts[key] ?: 0) + 1
@@ -385,7 +524,7 @@ class SwipeAgentService : AccessibilityService() {
         return null
     }
 
-    private fun tapCalibrated(pkg: String, like: Boolean, f: Filters): String? {
+    private fun tapCalibrated(pkg: String, like: Boolean, f: AgentSettings): String? {
         val t = f.taps[pkg] ?: return null
         val size = overlay.screenSize()
         val x = (if (like) t.likeX else t.nopeX) * size.x
@@ -451,24 +590,27 @@ class SwipeAgentService : AccessibilityService() {
         else -> null
     }
 
-    private fun merge(cached: List<String>, current: List<String>): List<String> =
-        cached + current.filter { it !in cached }
-
     override fun onInterrupt() = Unit
 
     override fun onDestroy() {
         scope.cancel()
         handler.removeCallbacksAndMessages(null)
         if (::overlay.isInitialized) overlay.destroy()
+        LocalModel.release()
         AgentState.setConnected(false)
         super.onDestroy()
     }
 
     private companion object {
+        const val TAG = "SwipeLab"
         const val DEBOUNCE_MS = 350L
         const val SETTLE_MS = 400L
+        const val AFTER_ACTION_MS = 900L
         const val VERIFY_MS = 2500L
-        const val MAX_SCROLLS = 3
+        /** Tiempo para que la tarjeta se vuelva transparente antes de capturar. */
+        const val CAPTURE_HIDE_MS = 180L
+        /** Tiempo para que la app muestre la foto siguiente. */
+        const val PHOTO_SETTLE_MS = 650L
         const val MAX_DEPTH = 40
         const val MAX_LINES = 300
     }

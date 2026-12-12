@@ -60,6 +60,7 @@ object ProfileExtractor {
         var smoking: Smoking? = null
         var looking: LookingFor? = null
         var kids: Kids? = null
+        var nameAgeCount = 0
 
         val clean = lines.map { it.trim() }.filter { it.isNotEmpty() }
         val normalized = clean.map(::norm)
@@ -69,6 +70,7 @@ object ProfileExtractor {
             val n = normalized[i]
             val next = normalized.getOrNull(i + 1)
 
+            if (nameAge.matches(raw)) nameAgeCount++
             if (age == null) {
                 val m = nameAge.find(raw)
                 if (m != null) {
@@ -125,6 +127,7 @@ object ProfileExtractor {
             lookingFor = looking,
             kids = kids,
             fullText = normalized.joinToString("\n"),
+            ambiguous = nameAgeCount > 1,
         )
     }
 

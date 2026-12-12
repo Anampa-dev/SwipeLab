@@ -86,6 +86,13 @@ class ProfileExtractorTest {
     }
 
     @Test
+    fun `dos perfiles en pantalla se marcan como animacion`() {
+        val p = ProfileExtractor.extract(listOf("Lucía, 31", "En Cusco", "Bruno, 26", "En Lima"))
+        assertTrue(p.ambiguous)
+        assertFalse(ProfileExtractor.extract(listOf("Lucía, 31", "En Cusco")).ambiguous)
+    }
+
+    @Test
     fun `millas se convierten a km`() {
         val p = ProfileExtractor.extract(listOf("Sam, 24", "10 miles away"))
         assertTrue(p.distanceKm!! in 16.0..16.2)

@@ -19,7 +19,7 @@ import dev.swipelab.agent.model.TapPoints
 
 /**
  * Ventanas del agente encima de la app de citas (TYPE_ACCESSIBILITY_OVERLAY, sin permiso extra):
- * - Tarjeta con la decisión y el porqué. No recibe toques.
+ * - Tarjeta con la decisión de la IA y el porqué. No recibe toques.
  * - Botón redondo ⏸/▶ para pausar el modo automático.
  * - Pantalla de calibración: registra dónde están ❤ y ✗.
  */
@@ -91,7 +91,10 @@ class OverlayController(
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                // Mientras la tarjeta está a la vista la pantalla no se apaga:
+                // el agente puede trabajar con el teléfono sobre la mesa.
+                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.TOP
@@ -145,6 +148,13 @@ class OverlayController(
         ensurePauseButton()
         pauseButton?.text = if (paused) "▶" else "⏸"
         pauseButton?.visibility = View.VISIBLE
+    }
+
+    /** Transparentes (sin quitarlas) para que no salgan en la captura de pantalla. */
+    fun setCaptureMode(capturing: Boolean) {
+        val a = if (capturing) 0f else 1f
+        card?.alpha = a
+        pauseButton?.alpha = a
     }
 
     fun hide() {

@@ -1,7 +1,7 @@
 package dev.swipelab.agent.service
 
 import dev.swipelab.agent.engine.Decision
-import dev.swipelab.agent.engine.Evaluation
+import dev.swipelab.agent.engine.Judgment
 import dev.swipelab.agent.model.Profile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,7 +13,8 @@ data class LiveSnapshot(
     val appLabel: String,
     val lines: List<String>,
     val profile: Profile,
-    val evaluation: Evaluation,
+    /** null mientras la IA está mirando el perfil. */
+    val judgment: Judgment?,
     val autoMode: Boolean,
     val at: Long = System.currentTimeMillis(),
 )
@@ -75,11 +76,12 @@ object AgentState {
         _calibrating.value = null
     }
 
-    fun publish(snapshot: LiveSnapshot, isNewProfile: Boolean) {
+    fun publish(snapshot: LiveSnapshot, countIt: Boolean) {
         _last.value = snapshot
-        if (!isNewProfile) return
+        val judgment = snapshot.judgment
+        if (!countIt || judgment == null) return
         _stats.update {
-            when (snapshot.evaluation.decision) {
+            when (judgment.decision) {
                 Decision.LIKE -> it.copy(evaluated = it.evaluated + 1, suggestedLike = it.suggestedLike + 1)
                 Decision.NOPE -> it.copy(evaluated = it.evaluated + 1, suggestedNope = it.suggestedNope + 1)
                 Decision.REVIEW -> it.copy(evaluated = it.evaluated + 1, review = it.review + 1)

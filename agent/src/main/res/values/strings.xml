@@ -2,5 +2,5 @@
 <resources>
     <string name="app_name">SwipeLab Agent</string>
     <string name="service_label">SwipeLab Agent</string>
-    <string name="service_description">Lee el perfil visible en las apps de citas que habilites y lo compara con tus filtros. En modo Asistente te muestra la recomendación; en modo Automático toca like o pasar por ti. Todo se procesa en el teléfono, sin internet.</string>
+    <string name="service_description">Mira el perfil visible en las apps de citas que habilites (fotos y texto) y una IA dentro del teléfono lo compara con lo que buscas. En modo Asistente te muestra la recomendación; en modo Automático toca like o pasar por ti. Las capturas nunca salen del teléfono.</string>
 </resources>

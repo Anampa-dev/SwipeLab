@@ -22,9 +22,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.RangeSlider
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -43,25 +44,36 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.swipelab.agent.data.FilterRepository
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import dev.swipelab.agent.ai.LocalModel
+import dev.swipelab.agent.ai.ModelStatus
+import dev.swipelab.agent.data.HistoryEntry
+import dev.swipelab.agent.data.HistoryStore
+import dev.swipelab.agent.data.SettingsRepository
 import dev.swipelab.agent.engine.Decision
+import dev.swipelab.agent.model.AgentSettings
 import dev.swipelab.agent.model.AppMode
-import dev.swipelab.agent.model.Filters
-import dev.swipelab.agent.model.Gender
-import dev.swipelab.agent.model.KidsPref
-import dev.swipelab.agent.model.LookingFor
-import dev.swipelab.agent.model.SmokingPref
 import dev.swipelab.agent.model.TargetApps
-import dev.swipelab.agent.model.UnknownPolicy
-import dev.swipelab.agent.model.parseList
+import java.text.DateFormat
+import java.util.Date
 import dev.swipelab.agent.service.AgentState
 import dev.swipelab.agent.service.LiveSnapshot
 import dev.swipelab.agent.service.SwipeAgentService
 import kotlin.math.roundToInt
 
 @Composable
-fun PanelScreen(repo: FilterRepository) {
-    val f by repo.filters.collectAsStateWithLifecycle()
+fun PanelScreen(repo: SettingsRepository, history: HistoryStore) {
+    val f by repo.settings.collectAsStateWithLifecycle()
+    val model by LocalModel.status.collectAsStateWithLifecycle()
+    val entries by history.entries.collectAsStateWithLifecycle()
     val connected by AgentState.connected.collectAsStateWithLifecycle()
     val last by AgentState.last.collectAsStateWithLifecycle()
     val stats by AgentState.stats.collectAsStateWithLifecycle()
@@ -70,12 +82,15 @@ fun PanelScreen(repo: FilterRepository) {
     val ctx = LocalContext.current
 
     var serviceEnabled by remember { mutableStateOf(isServiceEnabled(ctx)) }
-    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { serviceEnabled = isServiceEnabled(ctx) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        serviceEnabled = isServiceEnabled(ctx)
+        LocalModel.refresh(ctx)
+    }
 
+    Surface(color = Bg, contentColor = MaterialTheme.colorScheme.onSurface) {
     Column(
         Modifier
             .fillMaxSize()
-            .background(Bg)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -98,17 +113,18 @@ fun PanelScreen(repo: FilterRepository) {
             lastMethod = stats.lastMethod,
         )
 
+        DescriptionSection(f, repo)
+        AiSection(model)
         AppsSection(f, repo)
-        WhoSection(f, repo)
-        LifestyleSection(f, repo)
-        KeywordsSection(f, repo)
         BehaviourSection(f, repo)
+        HistorySection(entries, onClear = { history.clear() })
         DiagnosticsSection(last)
 
-        TextButton(onClick = { repo.reset(); AgentState.resetStats() }) {
-            Text("Restablecer filtros", color = Muted)
+        TextButton(onClick = { AgentState.resetStats() }) {
+            Text("Reiniciar contador de la sesión", color = Muted)
         }
         Spacer(Modifier.height(24.dp))
+    }
     }
 }
 
@@ -117,7 +133,7 @@ private fun Header() {
     Column {
         Text("SwipeLab Agent", fontSize = 28.sp, fontWeight = FontWeight.Bold)
         Text(
-            "Configura lo que buscas. El agente lee cada perfil, lo compara con tus filtros y te dice por qué sí o por qué no.",
+            "Escribe lo que buscas. Una IA dentro de tu teléfono mira las fotos y el texto de cada perfil y da ❤ o ✗ por ti.",
             fontSize = 14.sp,
             color = Muted,
             modifier = Modifier.padding(top = 4.dp),
@@ -162,7 +178,7 @@ private fun StatusSection(
         HorizontalDivider(Modifier.padding(vertical = 8.dp))
         val limit = if (maxActions > 0) " de $maxActions" else ""
         Text(
-            "Esta sesión: $evaluated perfiles leídos · ❤ $autoLikes · ✗ $autoNopes (${autoLikes + autoNopes}$limit acciones)",
+            "Esta sesión: $evaluated perfiles juzgados · ❤ $autoLikes · ✗ $autoNopes (${autoLikes + autoNopes}$limit acciones)",
             fontSize = 13.sp,
             color = Muted,
         )
@@ -177,79 +193,100 @@ private fun StatusSection(
 }
 
 @Composable
-private fun WhoSection(f: Filters, repo: FilterRepository) {
-    Section("A quién buscas", "Lo que no marques cuenta como \"cualquiera\".") {
-        FieldLabel("Género")
-        MultiChips(Gender.entries, f.genders, { it.label }) { set -> repo.update { it.copy(genders = set) } }
-
-        FieldLabel("Edad", "${f.ageMin} – ${f.ageMaxLabel}")
-        RangeSlider(
-            value = f.ageMin.toFloat()..f.ageMax.toFloat(),
-            onValueChange = { r ->
-                repo.update { it.copy(ageMin = r.start.roundToInt(), ageMax = r.endInclusive.roundToInt()) }
+private fun DescriptionSection(f: AgentSettings, repo: SettingsRepository) {
+    Section(
+        "Lo que buscas",
+        "Escríbelo como se lo dirías a un amigo. La IA lo usa para juzgar fotos y texto de cada perfil.",
+    ) {
+        var text by remember { mutableStateOf(f.description) }
+        OutlinedTextField(
+            value = text,
+            onValueChange = { v -> text = v; repo.update { it.copy(description = v) } },
+            placeholder = {
+                Text(
+                    "Ej.: mujer de 22 a 32 años, estilo natural, que no fume ni salga con cigarro en las fotos, " +
+                        "que no busque nada serio, sin hijos. Nada de perfiles solo con fotos en grupo.",
+                    color = Muted,
+                )
             },
-            valueRange = Filters.AGE_FLOOR.toFloat()..Filters.AGE_CEIL.toFloat(),
-            steps = Filters.AGE_CEIL - Filters.AGE_FLOOR - 1,
+            minLines = 4,
+            modifier = Modifier.fillMaxWidth(),
         )
+        Text(
+            "Cuanto más concreto, mejor. Si cambias el texto, la IA vuelve a juzgar los perfiles.",
+            fontSize = 12.sp,
+            color = Muted,
+            modifier = Modifier.padding(top = 6.dp),
+        )
+    }
+}
 
-        SwitchRow(
-            title = "Limitar distancia",
-            subtitle = f.maxDistanceKm?.let { "Hasta $it km" } ?: "Sin límite",
-            checked = f.maxDistanceKm != null,
-        ) { on -> repo.update { it.copy(maxDistanceKm = if (on) 25 else null) } }
-        f.maxDistanceKm?.let { km ->
-            Slider(
-                value = km.toFloat(),
-                onValueChange = { v -> repo.update { it.copy(maxDistanceKm = v.roundToInt()) } },
-                valueRange = 1f..150f,
-            )
+@Composable
+private fun AiSection(status: ModelStatus) {
+    val ctx = LocalContext.current
+    Section(
+        "IA en el teléfono",
+        "Gemma 4 E2B de Google (gratis, licencia abierta). Corre sin internet: las fotos nunca salen del teléfono. " +
+            "Pesa 2,6 GB y necesita un teléfono con 6 GB de RAM o más.",
+    ) {
+        when (status) {
+            ModelStatus.Missing, is ModelStatus.Failed -> {
+                if (status is ModelStatus.Failed) {
+                    Text("⚠ ${status.message}", color = Warn, fontSize = 13.sp, modifier = Modifier.padding(bottom = 8.dp))
+                }
+                Text("Aún no está descargada.", fontSize = 14.sp)
+                Spacer(Modifier.height(8.dp))
+                Button(onClick = { LocalModel.download(ctx, allowMobileData = false) }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Descargar con Wi-Fi (2,6 GB)")
+                }
+                TextButton(onClick = { LocalModel.download(ctx, allowMobileData = true) }) {
+                    Text("Descargar también con datos móviles", color = Muted)
+                }
+            }
+            is ModelStatus.Downloading -> {
+                Text(
+                    "Descargando… ${(status.fraction * 100).toInt()}% " +
+                        "(${status.downloaded / 1_000_000} de ${status.total / 1_000_000} MB)",
+                    fontSize = 14.sp,
+                )
+                LinearProgressIndicator(
+                    progress = { status.fraction },
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                )
+                TextButton(onClick = { LocalModel.cancelDownload(ctx) }) { Text("Cancelar", color = Muted) }
+            }
+            ModelStatus.Ready -> ModelReady("Lista ✓ — se carga en memoria al primer perfil.")
+            ModelStatus.Loading -> ModelReady("Cargando en memoria… (unos segundos)")
+            is ModelStatus.Loaded -> ModelReady("Funcionando ✓ (usa la ${status.backend})")
         }
-
-        FieldLabel("Ciudades (opcional)")
-        ListField(
-            initial = f.cities,
-            placeholder = "Lima, Callao",
-        ) { list -> repo.update { it.copy(cities = list) } }
     }
 }
 
 @Composable
-private fun LifestyleSection(f: Filters, repo: FilterRepository) {
-    Section("Estilo de vida e intención") {
-        FieldLabel("Fumar")
-        SingleChips(SmokingPref.entries, f.smoking, { it.label }) { v -> repo.update { it.copy(smoking = v) } }
-
-        FieldLabel("Qué busca")
-        MultiChips(LookingFor.entries, f.lookingFor, { it.label }) { set -> repo.update { it.copy(lookingFor = set) } }
-
-        FieldLabel("Hijos")
-        SingleChips(KidsPref.entries, f.kids, { it.label }) { v -> repo.update { it.copy(kids = v) } }
+private fun ModelReady(text: String) {
+    val ctx = LocalContext.current
+    Text(text, fontSize = 14.sp, color = Good)
+    var confirm by remember { mutableStateOf(false) }
+    TextButton(onClick = { if (confirm) LocalModel.delete(ctx) else confirm = true }) {
+        Text(if (confirm) "Toca otra vez para borrarla (2,6 GB)" else "Borrar la IA del teléfono", color = Muted)
     }
 }
 
 @Composable
-private fun KeywordsSection(f: Filters, repo: FilterRepository) {
-    Section("Palabras clave", "Se buscan en todo el texto del perfil, sin importar tildes ni mayúsculas.") {
-        FieldLabel("Suman puntos ★")
-        ListField(f.likeKeywords, "gatos, trekking, café") { list -> repo.update { it.copy(likeKeywords = list) } }
-        FieldLabel("Descartan ✗")
-        ListField(f.blockKeywords, "solo amistad, onlyfans") { list -> repo.update { it.copy(blockKeywords = list) } }
-    }
-}
-
-@Composable
-private fun BehaviourSection(f: Filters, repo: FilterRepository) {
-    Section("Cómo decide") {
-        FieldLabel("Si el perfil no muestra un dato que filtras")
-        SingleChips(UnknownPolicy.entries, f.unknownPolicy, { it.label }) { v -> repo.update { it.copy(unknownPolicy = v) } }
-
-        HorizontalDivider(Modifier.padding(vertical = 12.dp))
-
-        SwitchRow(
-            title = "Leer el perfil completo",
-            subtitle = "En automático, si falta un dato desplaza el perfil para buscarlo antes de decidir.",
-            checked = f.deepRead,
-        ) { on -> repo.update { it.copy(deepRead = on) } }
+private fun BehaviourSection(f: AgentSettings, repo: SettingsRepository) {
+    Section("Cómo trabaja") {
+        FieldLabel("Fotos que mira por perfil", "${f.photosPerProfile}")
+        Slider(
+            value = f.photosPerProfile.toFloat(),
+            onValueChange = { v -> repo.update { it.copy(photosPerProfile = v.roundToInt()) } },
+            valueRange = 1f..AgentSettings.MAX_PHOTOS.toFloat(),
+            steps = AgentSettings.MAX_PHOTOS - 2,
+        )
+        Text(
+            "Más fotos = mejor criterio pero más lento. En modo Asistente mira solo la foto visible.",
+            fontSize = 12.sp,
+            color = Muted,
+        )
 
         FieldLabel("Espera antes de cada toque", "${"%.1f".format(f.actionDelayMs / 1000f)} s")
         Slider(
@@ -264,11 +301,72 @@ private fun BehaviourSection(f: Filters, repo: FilterRepository) {
             onValueChange = { v -> repo.update { it.copy(maxActions = (v / 10).roundToInt() * 10) } },
             valueRange = 0f..500f,
         )
+        Text(
+            "Para que trabaje solo: deja la app de citas abierta y el teléfono enchufado. " +
+                "La pantalla no se apaga mientras el agente está activo. No puede trabajar si usas otra app.",
+            fontSize = 12.sp,
+            color = Muted,
+        )
     }
 }
 
 @Composable
-private fun AppsSection(f: Filters, repo: FilterRepository) {
+private fun HistorySection(entries: List<HistoryEntry>, onClear: () -> Unit) {
+    val likes = entries.count { it.decision == Decision.LIKE }
+    Section(
+        "Historial",
+        if (entries.isEmpty()) "Aquí verás a quién le dio ❤ o ✗ y por qué." else "${entries.size} perfiles · ❤ $likes · ✗ ${entries.size - likes}",
+    ) {
+        var onlyLikes by remember { mutableStateOf(false) }
+        if (entries.isNotEmpty()) {
+            SwitchRow("Solo los ❤", checked = onlyLikes) { onlyLikes = it }
+        }
+        val shown = entries.filter { !onlyLikes || it.decision == Decision.LIKE }.take(50)
+        shown.forEachIndexed { i, e ->
+            if (i > 0) HorizontalDivider(Modifier.padding(vertical = 8.dp))
+            HistoryRow(e)
+        }
+        if (entries.isNotEmpty()) {
+            TextButton(onClick = onClear) { Text("Borrar historial", color = Muted) }
+        }
+    }
+}
+
+@Composable
+private fun HistoryRow(e: HistoryEntry) {
+    val bitmap = remember(e.thumb) { e.thumb?.let { BitmapFactory.decodeFile(it) }?.asImageBitmap() }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.size(52.dp).clip(RoundedCornerShape(10.dp)),
+            )
+            Spacer(Modifier.width(12.dp))
+        }
+        Column(Modifier.weight(1f)) {
+            Row {
+                Text(
+                    if (e.decision == Decision.LIKE) "❤" else "✗",
+                    color = if (e.decision == Decision.LIKE) Good else Bad,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("${e.name}${e.age?.let { ", $it" } ?: ""}", fontWeight = FontWeight.Medium)
+            }
+            Text(e.reason, fontSize = 13.sp, color = Muted)
+            Text(
+                "${e.app} · ${DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(e.at))}",
+                fontSize = 11.sp,
+                color = Muted,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppsSection(f: AgentSettings, repo: SettingsRepository) {
     val ctx = LocalContext.current
     Section(
         "Apps y modo",
@@ -319,38 +417,26 @@ private fun AppsSection(f: Filters, repo: FilterRepository) {
 
 @Composable
 private fun DiagnosticsSection(last: LiveSnapshot?) {
-    Section("Último perfil leído", "Sirve para ver qué entendió el agente y ajustar si alguna app muestra los datos distinto.") {
+    Section("Último perfil", "Lo que leyó el agente en pantalla y lo que respondió la IA.") {
         if (last == null) {
             Text("Todavía nada. Abre la demo o una app de citas.", color = Muted, fontSize = 14.sp)
             return@Section
         }
         val p = last.profile
-        val e = last.evaluation
-        val color = when (e.decision) {
-            Decision.LIKE -> Good
-            Decision.NOPE -> Bad
-            Decision.REVIEW -> Warn
-        }
         Text("${last.appLabel} · ${p.name ?: "?"}, ${p.age ?: "?"}", fontWeight = FontWeight.Medium)
-        Text("${e.decision.label} · ${e.score}%", color = color, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
-        Text(e.summary, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
-
-        Spacer(Modifier.height(10.dp))
-        val fields = listOf(
-            "Género" to p.gender?.label,
-            "Ciudad" to p.city,
-            "Distancia" to p.distanceKm?.let { "${it.roundToInt()} km" },
-            "Fuma" to p.smoking?.label,
-            "Busca" to p.lookingFor?.label,
-            "Hijos" to p.kids?.label,
-        )
-        fields.forEach { (k, v) ->
-            Row(Modifier.fillMaxWidth().padding(vertical = 1.dp)) {
-                Text(k, color = Muted, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                Text(v ?: "no detectado", fontSize = 13.sp, color = if (v == null) Warn else Color.Unspecified)
+        val j = last.judgment
+        if (j == null) {
+            Text("La IA está mirando este perfil…", color = Muted, modifier = Modifier.padding(top = 4.dp))
+        } else {
+            val color = when (j.decision) {
+                Decision.LIKE -> Good
+                Decision.NOPE -> Bad
+                Decision.REVIEW -> Warn
             }
+            Text(j.decision.label, color = color, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 4.dp))
+            Text(j.reason, fontSize = 14.sp, modifier = Modifier.padding(top = 4.dp))
         }
-
+        Spacer(Modifier.height(6.dp))
         var showRaw by remember { mutableStateOf(false) }
         TextButton(onClick = { showRaw = !showRaw }) {
             Text(if (showRaw) "Ocultar texto leído" else "Ver texto leído (${last.lines.size} líneas)")
@@ -368,19 +454,6 @@ private fun DiagnosticsSection(last: LiveSnapshot?) {
             }
         }
     }
-}
-
-/** Campo de texto separado por comas que guarda la lista mientras escribes. */
-@Composable
-private fun ListField(initial: List<String>, placeholder: String, onChange: (List<String>) -> Unit) {
-    var text by remember(initial.isEmpty()) { mutableStateOf(initial.joinToString(", ")) }
-    OutlinedTextField(
-        value = text,
-        onValueChange = { text = it; onChange(parseList(it)) },
-        placeholder = { Text(placeholder, color = Muted) },
-        singleLine = true,
-        modifier = Modifier.fillMaxWidth(),
-    )
 }
 
 private fun isServiceEnabled(ctx: Context): Boolean {
